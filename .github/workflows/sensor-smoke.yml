@@ -1,0 +1,229 @@
+name: sensor-smoke
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Smoke (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - ubuntu-24.04
+          - ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Probe runner kernel, CPU, BTF, and KVM
+        run: |
+          echo "=== KERNEL ==="
+          uname -a
+          echo "=== CPU ==="
+          nproc
+          lscpu | head -n 30
+          echo "=== MEMORY ==="
+          free -h
+          echo "=== DISK ==="
+          df -h /
+          echo "=== BTF ==="
+          ls -lh /sys/kernel/btf/vmlinux || echo "BTF_MISSING"
+          echo "=== KVM ==="
+          ls -la /dev/kvm || echo "KVM_MISSING"
+          echo "=== BPF SYSCTL ==="
+          cat /proc/sys/kernel/unprivileged_bpf_disabled || true
+          sudo -n true && echo "SUDO_NOPASSWD=yes" || echo "SUDO_NOPASSWD=no"
+
+      - name: Install eBPF build toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang llvm make gcc libbpf-dev libelf-dev zlib1g-dev \
+            linux-tools-common linux-tools-generic
+          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" || true
+          BPFTOOL_BIN="$(command -v bpftool || true)"
+          if [ -z "$BPFTOOL_BIN" ] || ! "$BPFTOOL_BIN" version >/dev/null 2>&1; then
+            BPFTOOL_BIN="$(find /usr/lib/linux-tools -maxdepth 3 -name bpftool -type f -executable 2>/dev/null | head -n 1 || true)"
+          fi
+          echo "Resolved BPFTOOL_BIN=$BPFTOOL_BIN"
+          if [ -z "$BPFTOOL_BIN" ]; then
+            echo "ERROR: bpftool binary not found" >&2
+            exit 1
+          fi
+          "$BPFTOOL_BIN" version
+          echo "BPFTOOL_BIN=$BPFTOOL_BIN" >> "$GITHUB_ENV"
+
+      - name: Build CO-RE sensor and reader
+        run: |
+          make -C sensor BPFTOOL="$BPFTOOL_BIN"
+          ls -lh sensor/build/radr_sensor.bpf.o sensor/build/radr_reader
+
+      - name: Run live eBPF attach and workload capture
+        run: |
+          set -euo pipefail
+          sudo ./sensor/build/radr_reader \
+            --obj sensor/build/radr_sensor.bpf.o \
+            --out /tmp/smoke_events.jsonl \
+            --duration 8 \
+            2> /tmp/smoke_stderr.txt &
+          READER_PID=$!
+
+          sleep 1
+
+          # Harmless synthetic workload exercising execve, file_open, file_rename,
+          # access_denied, ipc_connect (AF_UNIX), and net_egress/net_ingress (AF_INET).
+          uname -a >/dev/null
+          ls /tmp >/dev/null
+          cat /etc/shadow >/dev/null 2>&1 || true
+
+          python3 - <<'PY'
+          import os, socket, threading, time
+
+          # File open + rename
+          a, b = "/tmp/radr_smoke_a.txt", "/tmp/radr_smoke_b.txt"
+          with open(a, "w") as f:
+              f.write("smoke\n")
+          os.rename(a, b)
+          with open(b, "r") as f:
+              _ = f.read()
+          os.unlink(b)
+
+          # AF_UNIX loopback (ipc_connect)
+          sock_path = "/tmp/radr_smoke.sock"
+          if os.path.exists(sock_path):
+              os.unlink(sock_path)
+          us = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+          us.bind(sock_path)
+          us.listen(1)
+
+          def unix_srv():
+              conn, _ = us.accept()
+              _ = conn.recv(64)
+              conn.sendall(b"ok")
+              conn.close()
+              us.close()
+
+          t1 = threading.Thread(target=unix_srv)
+          t1.start()
+          uc = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+          uc.connect(sock_path)
+          uc.sendall(b"hi")
+          _ = uc.recv(64)
+          uc.close()
+          t1.join()
+          os.unlink(sock_path)
+
+          # AF_INET loopback streaming burst (net_egress + net_ingress)
+          ts = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+          ts.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+          ts.bind(("127.0.0.1", 0))
+          port = ts.getsockname()[1]
+          ts.listen(1)
+
+          def tcp_srv():
+              conn, _ = ts.accept()
+              _ = conn.recv(1024)
+              for i in range(12):
+                  conn.sendall(f"chunk-{i:02d}-payload-bytes\n".encode())
+                  time.sleep(0.025)
+              conn.close()
+              ts.close()
+
+          t2 = threading.Thread(target=tcp_srv)
+          t2.start()
+          tc = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+          tc.connect(("127.0.0.1", port))
+          tc.sendall(b"request-prompt-placeholder\n")
+          chunks = 0
+          while True:
+              data = tc.recv(1024)
+              if not data:
+                  break
+              chunks += 1
+          tc.close()
+          t2.join()
+          print(f"Workload complete: received {chunks} TCP recv chunks on 127.0.0.1:{port}")
+          PY
+
+          wait "$READER_PID"
+          echo "=== READER STDERR ==="
+          cat /tmp/smoke_stderr.txt
+
+          python3 - <<'PY'
+          import collections, json, sys
+
+          counts = collections.Counter()
+          parse_errors = 0
+          total = 0
+          with open("/tmp/smoke_events.jsonl", "r", encoding="utf-8") as f:
+              for line in f:
+                  line = line.strip()
+                  if not line:
+                      continue
+                  total += 1
+                  try:
+                      rec = json.loads(line)
+                      counts[rec.get("event_type", "missing")] += 1
+                  except Exception:
+                      parse_errors += 1
+
+          print(f"total_lines={total} parse_errors={parse_errors}")
+          for k, v in sorted(counts.items()):
+              print(f"  {k}: {v}")
+
+          required = {"execve", "file_open", "file_rename", "ipc_connect", "net_egress", "net_ingress", "exit"}
+          missing = sorted(required - set(counts.keys()))
+          if parse_errors != 0 or total == 0 or missing:
+              print(f"FAIL: parse_errors={parse_errors}, total={total}, missing={missing}", file=sys.stderr)
+              sys.exit(1)
+          print("PASS: all required eBPF event types observed cleanly")
+          PY
+
+      - name: Run 10 ms periodic wake-up jitter probe
+        run: |
+          python3 - <<'PY'
+          import statistics, time
+
+          n = 500
+          interval_ns = 10_000_000  # 10 ms
+          lateness_ms = []
+
+          next_ns = time.monotonic_ns() + interval_ns
+          for _ in range(n):
+              now = time.monotonic_ns()
+              rem = next_ns - now
+              if rem > 0:
+                  time.sleep(rem / 1e9)
+              actual = time.monotonic_ns()
+              lateness_ms.append((actual - next_ns) / 1e6)
+              next_ns += interval_ns
+              if actual > next_ns:
+                  next_ns = actual + interval_ns
+
+          s = sorted(lateness_ms)
+          def pct(p):
+              idx = min(len(s) - 1, int(len(s) * p))
+              return s[idx]
+
+          gt2 = sum(1 for x in s if x > 2.0) / len(s) * 100.0
+          gt5 = sum(1 for x in s if x > 5.0) / len(s) * 100.0
+          gt10 = sum(1 for x in s if x > 10.0) / len(s) * 100.0
+
+          print(f"jitter_probe n={len(s)} interval_ms=10.0")
+          print(f"  min_ms={s[0]:.3f}")
+          print(f"  p50_ms={pct(0.50):.3f}")
+          print(f"  p95_ms={pct(0.95):.3f}")
+          print(f"  p99_ms={pct(0.99):.3f}")
+          print(f"  max_ms={s[-1]:.3f}")
+          print(f"  mean_ms={statistics.mean(s):.3f}")
+          print(f"  gt_2ms_pct={gt2:.2f}% gt_5ms_pct={gt5:.2f}% gt_10ms_pct={gt10:.2f}%")
+          PY

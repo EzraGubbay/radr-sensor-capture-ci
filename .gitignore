@@ -1,0 +1,4 @@
+sensor/build/
+sensor/ebpf/vmlinux.h
+*.jsonl
+*.log
